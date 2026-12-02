@@ -1,0 +1,8 @@
+# The ladder check's recorded exceptions. Columns:
+# corpus, slower method, faster method, metric, the largest gate gap allowed (%).
+# A gap past the limit fails the check, so an exception can only shrink.
+# 0.2.0: on CLIC-like photographs method 3 doesn't yet give smaller files
+# than method 2 by SSIMULACRA2 (+0.61% when recorded; tightened to 0.54 when
+# method 2's sampled filter search brought it to +0.534%); the check fails
+# if it grows. Revisit with trellis work.
+clic	3	2	SSIMU2	0.54

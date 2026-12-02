@@ -32,27 +32,33 @@ pub(crate) fn rgb_to_yuv420(width: usize, height: usize, data: &[u8], bpp: usize
         u: vec![0; cw * ch],
         v: vec![0; cw * ch],
     };
-    for r in 0..height {
-        for c in 0..width {
-            let p = &data[(r * width + c) * bpp..];
+    // Row slices and fixed-size pixels instead of an index per sample (the
+    // same arithmetic, so the same values).
+    let stride = width * bpp;
+    for (src, dst) in data
+        .chunks_exact(stride)
+        .take(height)
+        .zip(out.y.chunks_exact_mut(width))
+    {
+        for (p, y) in src.chunks_exact(bpp).zip(dst.iter_mut()) {
             let (rr, gg, bb) = (p[0] as i32, p[1] as i32, p[2] as i32);
-            out.y[r * width + c] = ((YR * rr + YG * gg + YB * bb + (16 << 16) + (1 << 15)) >> 16) as u8;
+            *y = ((YR * rr + YG * gg + YB * bb + (16 << 16) + (1 << 15)) >> 16) as u8;
         }
     }
+    let off = (128 << 18) + (1 << 17);
     for r in 0..ch {
+        let row0 = &data[(2 * r) * stride..(2 * r) * stride + stride];
+        let y1 = (2 * r + 1).min(height - 1);
+        let row1 = &data[y1 * stride..y1 * stride + stride];
+        let (us, vs) = (&mut out.u[r * cw..r * cw + cw], &mut out.v[r * cw..r * cw + cw]);
         for c in 0..cw {
-            let (mut sr, mut sg, mut sb) = (0i32, 0i32, 0i32);
-            for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-                let y = (2 * r + dy).min(height - 1);
-                let x = (2 * c + dx).min(width - 1);
-                let p = &data[(y * width + x) * bpp..];
-                sr += p[0] as i32;
-                sg += p[1] as i32;
-                sb += p[2] as i32;
-            }
-            let off = (128 << 18) + (1 << 17);
-            out.u[r * cw + c] = ((UR * sr + UG * sg + UB * sb + off) >> 18).clamp(0, 255) as u8;
-            out.v[r * cw + c] = ((VR * sr + VG * sg + VB * sb + off) >> 18).clamp(0, 255) as u8;
+            let x0 = 2 * c * bpp;
+            let x1 = (2 * c + 1).min(width - 1) * bpp;
+            let sr = row0[x0] as i32 + row0[x1] as i32 + row1[x0] as i32 + row1[x1] as i32;
+            let sg = row0[x0 + 1] as i32 + row0[x1 + 1] as i32 + row1[x0 + 1] as i32 + row1[x1 + 1] as i32;
+            let sb = row0[x0 + 2] as i32 + row0[x1 + 2] as i32 + row1[x0 + 2] as i32 + row1[x1 + 2] as i32;
+            us[c] = ((UR * sr + UG * sg + UB * sb + off) >> 18).clamp(0, 255) as u8;
+            vs[c] = ((VR * sr + VG * sg + VB * sb + off) >> 18).clamp(0, 255) as u8;
         }
     }
     if hide && bpp == 4 {

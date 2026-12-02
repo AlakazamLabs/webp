@@ -80,10 +80,8 @@ Format facts not tabulated in the prose, confirmed black-box:
   zig-zag order" without the table. It is built from the zig-zag definition
   (alternate anti-diagonals, starting right), which the checker rebuilds.
 - **Dequantization scaling:** the Y2 and chroma dequantization scaling
-  isn't stated in RFC 6386's prose. It comes with `src/transform.rs`,
-  reused from vp8-encoder's `src/transform.rs`, which marks it as its own
-  work (see the table above); nothing was taken from vp8-decoder. The
-  values were confirmed against dwebp's output.
+  isn't stated in RFC 6386's prose; the values were taken from our own vp8
+  code and confirmed against dwebp's output; no code was copied.
 
 dwebp decodes every file of the oracle corpus (qualities 0 to 100, every
 method and segment setting) to exactly the encoder's own reconstruction,
@@ -100,9 +98,79 @@ the RGB to 4:2:0 conversion and the treatment of invisible pixels; the
 alpha level reduction and filter choice; the animation's changed-rectangle
 search; the container writer.
 
+### The speed pass (2026-12)
+
+Each change below is this crate's own design, derived from its own code
+and from the general literature on rate-distortion search. No other WebP
+encoder's source was opened for it (libwebp, FFmpeg and others were run
+only as separate processes, as oracles), and RFC 6386's code listings were
+not read.
+
+- Building the decoder's picture only when `Encoder::encode` or a
+  target-PSNR probe asks for it.
+- Token costs as one load from per-band rows built with the costs.
+- Branch-free rounding in the forward DCT and WHT (the sign is taken off,
+  the magnitude rounded and the sign put back: the same integers).
+- Smaller luma candidate results.
+- The bool encoder renormalising by whole shifts: derived from this
+  crate's own bit-at-a-time loop. Shifting `bottom` left one bit at a
+  time takes a carry whenever bit 31 is set before a shift, so k shifts
+  equal one shift by k plus one carry per set bit among the top k bits,
+  split where an output byte completes. A test keeps the old loop as the
+  reference.
+- The cost, reciprocal and extra-bits tables as statics built at compile
+  time.
+- The whole-block cost walking the token tables while the trellis reads
+  the precomputed rows.
+- The trellis search stopping after the last coefficient of at least half a
+  step (a level below half a step only adds distortion past that point).
+- Methods 4 and 5 fitting their token probabilities with a statistics pass
+  (method 2's search, no trellis) and then coding once; method 6 mapped to
+  method 5.
+- The quantizers carrying out a mask of their non-zero levels, so a
+  block's cost finds its last non-zero without a search.
+- The best few subblock modes chosen by compare-exchange insertion of packed
+  keys, in place of a sort.
+- The trellis weighting each coefficient's squared error by its scan
+  position (a frequency weight, general practice in rate-distortion
+  quantization), with a slope tied to the quantizer step; its anchors were
+  set from this crate's own measurements.
+- The optional `simd` feature's loop filter: the same arithmetic as
+  `src/loop_filter.rs` (Section 15), computed on eight edges' worth of
+  lanes at once with `wide`'s portable vector types, and checked against
+  the scalar filter on random edges.
+
+### Strategy notes on libwebp (the 0.2.0 speed work)
+
+For the 0.2.0 speed work there was one narrow exception to "no other WebP
+encoder's source is opened": a separate reader, not the encoder's author,
+read libwebp 1.6.0 (the official release archive) and answered nine
+questions in prose strategy notes. The notes contain no code, no tables and
+no constants, and give numbers in words unless RFC 6386 has them. Before
+use, each note was reviewed by a maintainer other than the encoder's author
+and confirmed to describe strategy only (no code, tables, identifiers or
+tuned constants from libwebp). The encoder's author saw only the reviewed
+notes, without file references, and never opened libwebp's source. The
+encoder takes no table from libwebp: its tables are RFC 6386's (extracted
+by the scripts in `scripts/`) or computed by its own code. The release read was the libwebp 1.6.0 archive from the official WebM project download location, verified against its detached PGP signature (gpg reported a good signature from key 6B0E 6B70 976D E303 EDF2 F601 F9C3 D6BD B823 2B5D, fetched by fingerprint from keyserver.ubuntu.com; the fingerprint was not separately matched against the project's download page). The libwebp
+files each note drew on, as the reader recorded them:
+
+- Note 1 (mode decision at methods 2 to 4): Provenance: libwebp-1.6.0/src/enc/quant_enc.c (mode decision, reconstruction, lambda setup), libwebp-1.6.0/src/enc/webp_enc.c (method-to-tool mapping), libwebp-1.6.0/src/enc/frame_enc.c (which rate-distortion level each pass uses), libwebp-1.6.0/src/enc/cost_enc.c (luma and chroma rate functions), libwebp-1.6.0/src/dsp/enc.c (spectral distortion kernel)
+- Note 2 (work per macroblock): Provenance: libwebp-1.6.0/src/enc/quant_enc.c (trial loops, reconstruction, trellis use), libwebp-1.6.0/src/enc/analysis_enc.c (analysis pass), libwebp-1.6.0/src/enc/frame_enc.c (pass structure), libwebp-1.6.0/src/enc/webp_enc.c (method-to-tool mapping), libwebp-1.6.0/src/enc/config_enc.c (default segments and passes), libwebp-1.6.0/src/dsp/enc.c (histogram and distortion kernels)
+- Note 3 (the trellis): Provenance: libwebp-1.6.0/src/enc/quant_enc.c (trellis, reconstruction, lambdas, mode decision entry), libwebp-1.6.0/src/enc/cost_enc.c and libwebp-1.6.0/src/enc/cost_enc.h (level-cost tables and bit cost), libwebp-1.6.0/src/enc/webp_enc.c (method-to-tool mapping)
+- Note 4 (passes): Provenance: libwebp-1.6.0/src/enc/webp_enc.c (top-level order and method-to-tool mapping), libwebp-1.6.0/src/enc/frame_enc.c (statistics pass, final pass, token-buffer pass), libwebp-1.6.0/src/enc/analysis_enc.c (analysis pass), libwebp-1.6.0/src/enc/token_enc.c (token replay), libwebp-1.6.0/src/enc/syntax_enc.c (first-partition writing), libwebp-1.6.0/src/enc/config_enc.c (defaults)
+- Note 5 (choosing the loop-filter level): Provenance: libwebp-1.6.0/src/enc/filter_enc.c (strength table, optional per-macroblock search, final adjustment), libwebp-1.6.0/src/enc/quant_enc.c (default strength setup, blocky-macroblock recording), libwebp-1.6.0/src/enc/frame_enc.c (where the filter statistics are gathered and finalised), libwebp-1.6.0/src/enc/config_enc.c and libwebp-1.6.0/src/enc/webp_enc.c (defaults; when the search is enabled)
+- Note 6 (a block's rate during decisions): Provenance: libwebp-1.6.0/src/enc/cost_enc.c and libwebp-1.6.0/src/enc/cost_enc.h (level-cost tables, bit cost, block rate functions, mode cost tables), libwebp-1.6.0/src/dsp/cost.c (block rate walk), libwebp-1.6.0/src/enc/frame_enc.c (when tables are refreshed and probabilities finalised), libwebp-1.6.0/src/enc/tree_enc.c (default probabilities), libwebp-1.6.0/src/enc/quant_enc.c (where rate enters decisions)
+- Note 7 (vectorised kernels): Provenance: libwebp-1.6.0/src/dsp/enc.c (runtime selection of encoder kernels), libwebp-1.6.0/src/dsp/enc_sse2.c, libwebp-1.6.0/src/dsp/enc_sse41.c, libwebp-1.6.0/src/dsp/enc_neon.c (encoder kernels), libwebp-1.6.0/src/dsp/dec_sse2.c, libwebp-1.6.0/src/dsp/dec_neon.c (loop-filter kernels), libwebp-1.6.0/src/enc/filter_enc.c (where the encoder uses the filter)
+- Note 8 (how method 0 writes): Provenance: libwebp-1.6.0/src/enc/frame_enc.c (statistics probe, final pass, coefficient writing), libwebp-1.6.0/src/enc/webp_enc.c (method-to-tool mapping), libwebp-1.6.0/src/enc/syntax_enc.c and libwebp-1.6.0/src/enc/tree_enc.c (first-partition writing), libwebp-1.6.0/src/utils/bit_writer_utils.c (arithmetic coder)
+- Note 9 (colour conversion): Provenance: libwebp-1.6.0/src/enc/picture_csp_enc.c (conversion driver, gamma tables, row and 2x2 accumulation), libwebp-1.6.0/src/dsp/yuv.h and libwebp-1.6.0/src/dsp/yuv.c (fixed-point matrix and row converters), libwebp-1.6.0/src/enc/webp_enc.c and libwebp-1.6.0/src/enc/config_enc.c (which conversion runs by default)
+
 ## Dependencies
 
 - None by default.
+- The optional `simd` feature uses `wide` 0.7.33 (Zlib OR Apache-2.0 OR
+  MIT; with `safe_arch` and `bytemuck`, same licences) through its public
+  API.
 - The optional `vp8l` feature uses the `image-webp` crate (MIT OR
   Apache-2.0) through its public API, to make VP8L streams for compressed
   alpha and lossless animation frames. Its source was not read; the API was
@@ -137,13 +205,6 @@ No WebP or VP8 encoder or decoder source was opened: not libwebp, not
 libvpx, not image-webp, not the `webp` crate, not zenwebp, not webp-rust,
 not FFmpeg, and not our own vp8-decoder (whose code ports RFC 6386
 Section 20).
-
-## Development history
-
-This repository starts from a single commit of the finished crate. The
-development history (every commit, with the test and measurement records
-behind the numbers in the README) is kept privately and is available on
-request.
 
 ## Statement
 

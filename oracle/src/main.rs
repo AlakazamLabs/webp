@@ -10,6 +10,8 @@
 //! - `rd IMAGES OUT`: rate-distortion curves (PSNR, SSIM, SSIMULACRA2)
 //!   against `cwebp` at matched settings, and BD-rates.
 //! - `speed IMAGES`: single-threaded encode times, ours and cwebp's.
+//! - `bench`, `speedcmp`, `manifest`, `buckets`, `counters`: the speed
+//!   pass's harness (see `bench.rs`).
 
 use std::fs;
 use std::io::Cursor;
@@ -19,9 +21,72 @@ use std::time::Instant;
 
 use webp_lossy::{AnimationConfig, AnimationEncoder, Config, Encoder, FrameKind, Picture};
 
+mod bench;
 mod metrics;
 
+/// Bytes of never-executed code placed before the library's code in this
+/// binary, from `WEBP_LAYOUT_PAD` at build time (the speed method's layout
+/// spread: the same library code at different addresses).
+const LAYOUT_PAD: usize = {
+    match option_env!("WEBP_LAYOUT_PAD") {
+        None => 0,
+        Some(s) => {
+            let b = s.as_bytes();
+            let mut n = 0;
+            let mut i = 0;
+            while i < b.len() {
+                n = n * 10 + (b[i] - b'0') as usize;
+                i += 1;
+            }
+            n
+        }
+    }
+};
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+std::arch::global_asm!(
+    ".pushsection .text.webp_layout_pad,\"ax\",@progbits",
+    ".globl webp_layout_pad",
+    "webp_layout_pad:",
+    "ret",
+    ".skip {n}",
+    ".popsection",
+    n = const LAYOUT_PAD,
+);
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+std::arch::global_asm!(
+    ".section __TEXT,__text,regular,pure_instructions",
+    ".globl _webp_layout_pad",
+    "_webp_layout_pad:",
+    "ret",
+    ".skip {n}",
+    n = const LAYOUT_PAD,
+);
+
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+extern "C" {
+    fn webp_layout_pad();
+}
+
+/// Keeps the padding in the binary (the linker drops unreferenced sections).
+fn keep_layout_pad() {
+    #[cfg(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    {
+        let f: unsafe extern "C" fn() = webp_layout_pad;
+        std::hint::black_box(f);
+    }
+    std::hint::black_box(LAYOUT_PAD);
+}
+
 fn main() {
+    keep_layout_pad();
     let args: Vec<String> = std::env::args().collect();
     let code = match args.get(1).map(String::as_str) {
         Some("corpus") => corpus(Path::new(&args[2])),
@@ -30,8 +95,19 @@ fn main() {
         Some("speed") => speed(Path::new(&args[2])),
         Some("alpha") => alpha_sizes(Path::new(&args[2]), Path::new(&args[3])),
         Some("anim") => anim_sizes(Path::new(&args[2]), Path::new(&args[3])),
+        Some("bench") => bench::bench(&args[2..]),
+        Some("speedcmp") => bench::speedcmp(&args[2..]),
+        Some("manifest") => bench::manifest(&args[2..]),
+        Some("buckets") => bench::buckets(&args[2..]),
+        Some("counters") => bench::counters(&args[2..]),
+        Some("toppm") => bench::toppm(&args[2..]),
+        Some("rdours") => bench::rdours(&args[2..]),
+        Some("synth") => synth(Path::new(&args[2])),
+        Some("rdplanes") => bench::rdplanes(&args[2..]),
+        Some("ppm2png") => ppm2png(Path::new(&args[2]), Path::new(&args[3])),
+        Some("bdcmp") => bench::bdcmp(&args[2..]),
         _ => {
-            eprintln!("usage: webp-oracle corpus OUT | compare DIR | rd IMAGES OUT | speed IMAGES");
+            eprintln!("usage: webp-oracle corpus OUT | compare DIR | rd IMAGES OUT | speed IMAGES | bench | speedcmp | manifest | buckets | counters");
             2
         }
     };
@@ -508,17 +584,17 @@ fn read_png_rgb(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((w, h, rgb))
 }
 
-fn write_ppm(path: &Path, w: u32, h: u32, rgb: &[u8]) {
+pub(crate) fn write_ppm(path: &Path, w: u32, h: u32, rgb: &[u8]) {
     let mut d = format!("P6\n{w} {h}\n255\n").into_bytes();
     d.extend_from_slice(rgb);
     fs::write(path, d).expect("write ppm");
 }
 
-fn tool(name: &str) -> String {
+pub(crate) fn tool(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} must name the tool"))
 }
 
-fn run(cmd: &mut Command) {
+pub(crate) fn run(cmd: &mut Command) {
     let out = cmd.output().expect("spawn");
     assert!(
         out.status.success(),
@@ -536,7 +612,7 @@ fn decode_dwebp(webp: &Path, ppm: &Path) -> Vec<u8> {
 
 /// One encode's measurements.
 #[derive(Clone, Copy, Debug)]
-struct Point {
+pub(crate) struct Point {
     bpp: f64,
     psnr: f64,
     ssim_db: f64,
@@ -750,6 +826,139 @@ fn speed(images: &Path) -> i32 {
             pixels / 1e6 / theirs,
             files.len()
         );
+    }
+    0
+}
+
+/// `ppm2png IN.ppm OUT.png`: a binary 8-bit PPM (P6) as an RGB PNG.
+fn ppm2png(src: &Path, dst: &Path) -> i32 {
+    let d = fs::read(src).expect("read ppm");
+    let mut fields = Vec::new();
+    let mut i = 0;
+    while fields.len() < 4 {
+        while d[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if d[i] == b'#' {
+            while d[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let s = i;
+        while !d[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        fields.push(String::from_utf8_lossy(&d[s..i]).into_owned());
+    }
+    assert_eq!(fields[0], "P6", "binary PPM only");
+    assert_eq!(fields[3], "255", "8-bit PPM only");
+    let (w, h): (u32, u32) = (fields[1].parse().expect("width"), fields[2].parse().expect("height"));
+    let rgb = &d[i + 1..i + 1 + (w * h * 3) as usize];
+    let f = fs::File::create(dst).expect("create");
+    let mut e = png::Encoder::new(f, w, h);
+    e.set_color(png::ColorType::Rgb);
+    e.set_depth(png::BitDepth::Eight);
+    e.write_header().expect("header").write_image_data(rgb).expect("png");
+    0
+}
+
+/// `synth OUT`: generated held-out pictures (no source, no licence): smooth
+/// gradients, flat fields with sharp edges, colour bars, a screen-like
+/// panel of thin text-like strokes on flat colour, and a checkerboard with
+/// soft noise. 1920x1080 RGB PNGs.
+fn synth(out: &Path) -> i32 {
+    fs::create_dir_all(out).expect("mkdir");
+    let (w, h) = (1920u32, 1080u32);
+    let mut seed = 12345u32;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    type Gen<'a> = Box<dyn FnMut(u32, u32) -> [u8; 3] + 'a>;
+    let mut gens: Vec<(&str, Gen)> = vec![
+        (
+            "synth_gradient",
+            Box::new(|x, y| {
+                [
+                    (x * 255 / w) as u8,
+                    (y * 255 / h) as u8,
+                    ((x + y) * 255 / (w + h)) as u8,
+                ]
+            }),
+        ),
+        (
+            "synth_radial",
+            Box::new(|x, y| {
+                let (dx, dy) = (x as f32 - w as f32 / 2.0, y as f32 - h as f32 / 2.0);
+                let r = ((dx * dx + dy * dy).sqrt() / (w as f32 / 2.0)).min(1.0);
+                [(255.0 * (1.0 - r)) as u8, (180.0 * r) as u8, 90]
+            }),
+        ),
+        (
+            "synth_flat_edges",
+            Box::new(|x, y| {
+                let cell = (x / 240 + y / 180) % 4;
+                [[40, 60, 200], [230, 230, 230], [200, 40, 40], [20, 140, 60]][cell as usize]
+            }),
+        ),
+        (
+            "synth_bars",
+            Box::new(|x, _| {
+                [
+                    [255, 255, 255],
+                    [255, 255, 0],
+                    [0, 255, 255],
+                    [0, 255, 0],
+                    [255, 0, 255],
+                    [255, 0, 0],
+                    [0, 0, 255],
+                    [0, 0, 0],
+                ][(x * 8 / w) as usize]
+            }),
+        ),
+        (
+            "synth_screen",
+            Box::new(|x, y| {
+                let in_panel = x > 120 && x < 1800 && y > 90 && y < 990;
+                if !in_panel {
+                    return [52, 56, 64];
+                }
+                let line = (y - 90) % 28;
+                let glyph = (x / 9) % 7 != 0 && line > 8 && line < 22 && (x / 3 + y / 2) % 5 != 0;
+                if y < 150 {
+                    [30, 90, 180]
+                } else if glyph && x % 600 < 520 {
+                    [20, 20, 24]
+                } else {
+                    [250, 250, 248]
+                }
+            }),
+        ),
+        (
+            "synth_checker_noise",
+            Box::new(|x, y| {
+                let c = if (x / 32 + y / 32) % 2 == 0 { 70 } else { 190 };
+                let n = (rnd() % 21) as i32 - 10;
+                let v = (c + n).clamp(0, 255) as u8;
+                [v, v, v]
+            }),
+        ),
+    ];
+    for (name, g) in gens.iter_mut() {
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.extend_from_slice(&g(x, y));
+            }
+        }
+        let f = fs::File::create(out.join(format!("{name}.png"))).expect("create");
+        let mut e = png::Encoder::new(f, w, h);
+        e.set_color(png::ColorType::Rgb);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header().expect("header").write_image_data(&rgb).expect("png");
     }
     0
 }

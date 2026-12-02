@@ -25,6 +25,7 @@ pub(crate) const CWS_SIZE: usize = CWS * 9;
 /// `stride`). Luma (`n` = 16) also gets the above-right pixels: from the
 /// macroblock above and to the right, or, for the rightmost macroblock, the
 /// last pixel of the row above repeated (Section 12.3); 127 on the top row.
+#[cfg_attr(webp_profiling, inline(never))]
 pub(crate) fn fill_edges(ws: &mut [u8], n: usize, rec: &[u8], stride: usize, mbx: usize, mby: usize, mb_cols: usize) {
     let ws_stride = n + 1 + if n == 16 { 4 } else { 0 };
     let x = mbx * n;
@@ -52,6 +53,7 @@ pub(crate) fn fill_edges(ws: &mut [u8], n: usize, rec: &[u8], stride: usize, mbx
 /// Predicts the whole `n` x `n` block (16 luma or 8 chroma) with a
 /// whole-block mode, into `out` (stride `n`). `top` and `left`: the block is
 /// on the frame's top row or left column, which changes DC_PRED only.
+#[cfg_attr(webp_profiling, inline(never))]
 pub(crate) fn predict_block(ws: &[u8], n: usize, mode: u8, top: bool, left: bool, out: &mut [u8]) {
     let s = n + 1 + if n == 16 { 4 } else { 0 };
     let a = &ws[1..=n];
@@ -115,6 +117,7 @@ fn avg2(x: u8, y: u8) -> u8 {
 /// subblocks and the macroblock's edges; the right-column subblocks below
 /// the first row must see the macroblock's above-right pixels in their
 /// above-right positions (see [`spread_above_right`]).
+#[cfg_attr(webp_profiling, inline(never))]
 pub(crate) fn predict_subblock(ws: &[u8], pos: usize, mode: u8, out: &mut [u8; 16]) {
     let s = LWS;
     // A[-1..8]: P, the 4 pixels above and the 4 above-right.

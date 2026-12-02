@@ -27,6 +27,97 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+// Work counters for profiling builds (`--cfg webp_profiling`); nothing
+// otherwise.
+#[cfg(webp_profiling)]
+macro_rules! count {
+    ($c:ident, $n:expr) => {
+        crate::profiling::$c.fetch_add($n as u64, std::sync::atomic::Ordering::Relaxed)
+    };
+}
+#[cfg(not(webp_profiling))]
+macro_rules! count {
+    ($c:ident, $n:expr) => {};
+}
+
+/// Work counters, only in builds with `--cfg webp_profiling` (not a
+/// feature: not part of the API).
+#[cfg(webp_profiling)]
+#[doc(hidden)]
+pub mod profiling {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    macro_rules! counters {
+        ($($name:ident),*) => {
+            $(
+                #[doc = stringify!($name)]
+                pub static $name: AtomicU64 = AtomicU64::new(0);
+            )*
+            /// Every counter's name and value.
+            pub fn snapshot() -> Vec<(&'static str, u64)> {
+                vec![$((stringify!($name), $name.load(Ordering::Relaxed))),*]
+            }
+            /// Sets every counter to zero.
+            pub fn reset() {
+                $($name.store(0, Ordering::Relaxed);)*
+            }
+        };
+    }
+    counters!(
+        FRAMES,
+        PASSES,
+        MACROBLOCKS,
+        LUMA16_CALLS,
+        SUB_CALLS,
+        CHROMA_CALLS,
+        PLAIN_BLOCKS,
+        TRELLIS_BLOCKS,
+        TRELLIS_POSITIONS,
+        TRELLIS_STATES,
+        TRELLIS_END_PAST_HALF,
+        B4_CHANGED_BLOCKS,
+        P4_DECISION_COST,
+        P4_FINAL_COST,
+        FILTER_TRIALS
+    );
+
+    /// B4: the rate (1/256 bits) and squared coefficient error its bound
+    /// adds over the full search, summed over the blocks it changes.
+    pub static B4_DRATE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    /// See [`B4_DRATE`].
+    pub static B4_DDIST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+    /// Trellis blocks by the scan position after the last coefficient
+    /// whose plain level (rounded down) is non-zero (0: none).
+    pub static TRELLIS_LAST_BASE: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+    /// The same for the last coefficient above half a step.
+    pub static TRELLIS_LAST_HALF: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+    /// Trellis blocks by the position after their last non-zero level as
+    /// chosen (0: all zero).
+    pub static TRELLIS_END: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+
+    /// The histograms, by name.
+    pub fn histograms() -> Vec<(&'static str, [u64; 17])> {
+        let read = |h: &[AtomicU64; 17]| std::array::from_fn(|i| h[i].load(Ordering::Relaxed));
+        vec![
+            ("TRELLIS_LAST_BASE", read(&TRELLIS_LAST_BASE)),
+            ("TRELLIS_LAST_HALF", read(&TRELLIS_LAST_HALF)),
+            ("TRELLIS_END", read(&TRELLIS_END)),
+        ]
+    }
+
+    /// Sets the histograms (and the B4 sums) to zero.
+    pub fn reset_histograms() {
+        B4_DRATE.store(0, Ordering::Relaxed);
+        B4_DDIST.store(0, Ordering::Relaxed);
+        for h in [&TRELLIS_LAST_BASE, &TRELLIS_LAST_HALF, &TRELLIS_END] {
+            for c in h {
+                c.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 mod alpha;
 mod anim;
 mod bool_encoder;
@@ -38,6 +129,8 @@ mod loop_filter;
 mod lossless;
 mod predict;
 mod riff;
+#[cfg(feature = "simd")]
+mod simd;
 mod tables;
 mod tokens;
 mod transform;
@@ -59,7 +152,10 @@ pub struct Config {
     /// Quality from 0 (smallest) to 100 (best). Default 75.
     pub quality: f32,
     /// Speed against compression, from 0 (fastest) to 6 (smallest).
-    /// Default 4.
+    /// Default 4. Methods 5 and 6 currently produce the same output; 6 is
+    /// kept for compatibility and may get its own, slower search later. On
+    /// CLIC-like photographs, method 3 doesn't yet give smaller files than
+    /// method 2 by SSIMULACRA2.
     pub method: u8,
     /// Aim for at most this many bytes of file (the encoder searches the
     /// quality; `quality` is then ignored). If even the lowest quality is
@@ -365,57 +461,70 @@ impl Encoder {
     /// Encodes non-premultiplied RGBA (`width * height * 4` bytes). Alpha
     /// is stored only if some pixel is not fully opaque.
     pub fn encode_rgba(&self, width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, EncodeError> {
-        Ok(self
-            .encode(Picture::Rgba {
-                width,
-                height,
-                data: rgba,
-            })?
-            .data)
+        self.encode_data(Picture::Rgba {
+            width,
+            height,
+            data: rgba,
+        })
     }
 
     /// Encodes RGB (`width * height * 3` bytes).
     pub fn encode_rgb(&self, width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, EncodeError> {
-        Ok(self
-            .encode(Picture::Rgb {
-                width,
-                height,
-                data: rgb,
-            })?
-            .data)
+        self.encode_data(Picture::Rgb {
+            width,
+            height,
+            data: rgb,
+        })
     }
 
     /// Encodes Y'CbCr 4:2:0 planes (see [`Picture::Yuv420`]).
     pub fn encode_yuv420(&self, width: u32, height: u32, y: &[u8], u: &[u8], v: &[u8]) -> Result<Vec<u8>, EncodeError> {
-        Ok(self.encode(Picture::Yuv420 { width, height, y, u, v })?.data)
+        self.encode_data(Picture::Yuv420 { width, height, y, u, v })
     }
 
     /// Encodes `picture` and also returns what a decoder will make of it.
     pub fn encode(&self, picture: Picture<'_>) -> Result<Output, EncodeError> {
-        self.config.validate()?;
+        let (data, prepared, vp8, quantizer) = self.encode_inner(&picture, true)?;
         let (width, height) = picture.size();
-        check_size(width, height)?;
-        let prepared = prepare(&picture, self.config.exact)?;
-        let (vp8, quantizer) = encode_vp8_searching(&prepared.planes, width, height, &self.config)?;
-        let alph = match &prepared.alpha {
-            Some(a) => Some(alpha::alph_payload(
-                width as usize,
-                height as usize,
-                a,
-                self.config.alpha_quality,
-                self.config.method,
-            )?),
-            None => None,
-        };
-        let data = riff::still(width, height, &vp8.data, alph.as_deref(), &self.meta)?;
-        let reconstruction = crop(&vp8.recon, width, height);
-        let psnr = psnr(&prepared.planes, &vp8.recon, width as usize, height as usize);
+        let recon = vp8.recon.as_ref().expect("asked for the reconstruction");
+        let reconstruction = crop(recon, width, height);
+        let psnr = psnr(&prepared.planes, recon, width as usize, height as usize);
         Ok(Output {
             data,
             reconstruction,
             quantizer,
             psnr,
         })
+    }
+
+    /// Encodes `picture` and returns only the file (the decoder's picture
+    /// isn't built).
+    fn encode_data(&self, picture: Picture<'_>) -> Result<Vec<u8>, EncodeError> {
+        Ok(self.encode_inner(&picture, false)?.0)
+    }
+
+    fn encode_inner(
+        &self,
+        picture: &Picture<'_>,
+        want_recon: bool,
+    ) -> Result<(Vec<u8>, Prepared, vp8::Encoded, u8), EncodeError> {
+        self.config.validate()?;
+        let (width, height) = picture.size();
+        check_size(width, height)?;
+        let prepared = prepare(picture, self.config.exact)?;
+        let (vp8, quantizer) = encode_vp8_searching(&prepared.planes, width, height, &self.config, want_recon)?;
+        let alph = match &prepared.alpha {
+            Some(a) => Some(alpha::alph_payload(
+                width as usize,
+                height as usize,
+                a,
+                self.config.alpha_quality,
+                self.config.method.min(5),
+            )?),
+            None => None,
+        };
+        let data = riff::still(width, height, &vp8.data, alph.as_deref(), &self.meta)?;
+        Ok((data, prepared, vp8, quantizer))
     }
 }
 
@@ -477,7 +586,7 @@ fn prepare(picture: &Picture<'_>, exact: bool) -> Result<Prepared, EncodeError> 
     }
 }
 
-fn params(config: &Config, q: u8, method: u8, segments: u8) -> vp8::Params {
+fn params(config: &Config, q: u8, method: u8, segments: u8, recon: bool) -> vp8::Params {
     vp8::Params {
         q,
         method,
@@ -486,6 +595,7 @@ fn params(config: &Config, q: u8, method: u8, segments: u8) -> vp8::Params {
         filter_level: config.filter_level,
         simple_filter: config.simple_filter,
         sharpness: config.filter_sharpness,
+        recon,
     }
 }
 
@@ -497,10 +607,11 @@ fn encode_vp8_at(
     height: u32,
     config: &Config,
     q: u8,
+    recon: bool,
 ) -> Result<vp8::Encoded, EncodeError> {
-    let attempts = [(config.method, config.segments), (0, config.segments), (0, 1)];
+    let attempts = [(config.method.min(5), config.segments), (0, config.segments), (0, 1)];
     for (method, segments) in attempts {
-        match vp8::encode_frame(planes, width, height, &params(config, q, method, segments)) {
+        match vp8::encode_frame(planes, width, height, &params(config, q, method, segments, recon)) {
             Ok(e) => return Ok(e),
             Err(vp8::FrameError::FirstPartitionTooLarge) => continue,
         }
@@ -515,15 +626,20 @@ fn encode_vp8_searching(
     width: u32,
     height: u32,
     config: &Config,
+    want_recon: bool,
 ) -> Result<(vp8::Encoded, u8), EncodeError> {
     let (w, h) = (width as usize, height as usize);
-    let encode = |q: u8| encode_vp8_at(planes, width, height, config, q);
+    let encode = |q: u8| encode_vp8_at(planes, width, height, config, q, want_recon);
     if let Some(size) = config.target_size {
         // The container header is counted; alpha and metadata are not.
         return finest_passing(encode, |e| e.data.len() + 20 <= size);
     }
     if let Some(t) = config.target_psnr {
-        return coarsest_passing(encode, |e| psnr(planes, &e.recon, w, h) >= t as f64);
+        // Every probe needs the decoder's picture for its PSNR.
+        let encode = |q: u8| encode_vp8_at(planes, width, height, config, q, true);
+        return coarsest_passing(encode, |e| {
+            psnr(planes, e.recon.as_ref().expect("asked for the reconstruction"), w, h) >= t as f64
+        });
     }
     let q = quality_to_q(config.quality);
     Ok((encode(q)?, q))
@@ -635,14 +751,14 @@ fn encode_frame_chunks(
         },
         config.exact,
     )?;
-    let (vp8, _) = encode_vp8_searching(&prepared.planes, width, height, config)?;
+    let (vp8, _) = encode_vp8_searching(&prepared.planes, width, height, config, false)?;
     let alph = match &prepared.alpha {
         Some(a) => Some(alpha::alph_payload(
             width as usize,
             height as usize,
             a,
             config.alpha_quality,
-            config.method,
+            config.method.min(5),
         )?),
         None => None,
     };

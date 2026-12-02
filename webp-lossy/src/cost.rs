@@ -4,19 +4,37 @@ use crate::consts::*;
 use crate::transform::MAX_LEVEL;
 use std::sync::OnceLock;
 
+/// `-log2(p / 256) x 256` rounded, for p = 0 to 256 (p = 0 costs as 1).
+/// Generated once from that formula; `bit_cost_table_is_the_formula`
+/// checks it.
+#[rustfmt::skip]
+const BIT_COST_TABLE: [u32; 257] = [
+    2048, 2048, 1792, 1642, 1536, 1454, 1386, 1329, 1280, 1236, 1198, 1162, 1130, 1101, 1073, 1048,
+    1024, 1002, 980, 961, 942, 924, 906, 890, 874, 859, 845, 831, 817, 804, 792, 780,
+    768, 757, 746, 735, 724, 714, 705, 695, 686, 676, 668, 659, 650, 642, 634, 626,
+    618, 611, 603, 596, 589, 582, 575, 568, 561, 555, 548, 542, 536, 530, 524, 518,
+    512, 506, 501, 495, 490, 484, 479, 474, 468, 463, 458, 453, 449, 444, 439, 434,
+    430, 425, 420, 416, 412, 407, 403, 399, 394, 390, 386, 382, 378, 374, 370, 366,
+    362, 358, 355, 351, 347, 343, 340, 336, 333, 329, 326, 322, 319, 315, 312, 309,
+    305, 302, 299, 296, 292, 289, 286, 283, 280, 277, 274, 271, 268, 265, 262, 259,
+    256, 253, 250, 247, 245, 242, 239, 236, 234, 231, 228, 226, 223, 220, 218, 215,
+    212, 210, 207, 205, 202, 200, 197, 195, 193, 190, 188, 185, 183, 181, 178, 176,
+    174, 171, 169, 167, 164, 162, 160, 158, 156, 153, 151, 149, 147, 145, 143, 140,
+    138, 136, 134, 132, 130, 128, 126, 124, 122, 120, 118, 116, 114, 112, 110, 108,
+    106, 104, 102, 101, 99, 97, 95, 93, 91, 89, 87, 86, 84, 82, 80, 78,
+    77, 75, 73, 71, 70, 68, 66, 64, 63, 61, 59, 58, 56, 54, 53, 51,
+    49, 48, 46, 44, 43, 41, 40, 38, 36, 35, 33, 32, 30, 28, 27, 25,
+    24, 22, 21, 19, 18, 16, 15, 13, 12, 10, 9, 7, 6, 4, 3, 1,
+    0,
+];
+
+/// [`BIT_COST_TABLE`] as a static: one copy, read at run time.
+static BIT_COST: [u32; 257] = BIT_COST_TABLE;
+
 /// The cost of a bool with probability `prob / 256` of being zero.
 #[inline]
 pub(crate) fn bit_cost(prob: u8, bit: bool) -> u32 {
-    static TABLE: OnceLock<[u32; 257]> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut t = [0u32; 257];
-        for (p, c) in t.iter_mut().enumerate().skip(1) {
-            *c = (-(p as f64 / 256.0).log2() * 256.0).round() as u32;
-        }
-        t[0] = t[1];
-        t
-    });
-    table[if bit { 256 - prob as usize } else { prob as usize }]
+    BIT_COST[if bit { 256 - prob as usize } else { prob as usize }]
 }
 
 /// The cost of tree-coded `value`.
@@ -49,7 +67,7 @@ pub(crate) const EOB: usize = 11;
 
 /// Costs of the extra bits of each level (0 below 5), plus the sign bit for
 /// every non-zero level.
-fn extra_and_sign(level: u32) -> u32 {
+const fn extra_and_sign(level: u32) -> u32 {
     if level == 0 {
         return 0;
     }
@@ -64,17 +82,31 @@ fn extra_and_sign(level: u32) -> u32 {
     };
     let v = level - base;
     let n = probs.len();
-    let extra: u32 = probs
-        .iter()
-        .enumerate()
-        .map(|(i, &p)| bit_cost(p, (v >> (n - 1 - i)) & 1 == 1))
-        .sum();
+    let mut extra = 0;
+    let mut i = 0;
+    while i < n {
+        let bit = (v >> (n - 1 - i)) & 1 == 1;
+        let p = probs[i] as usize;
+        extra += BIT_COST_TABLE[if bit { 256 - p } else { p }];
+        i += 1;
+    }
     extra + 256
 }
 
+/// [`extra_and_sign`] of every level up to [`MAX_LEVEL`].
+static EXTRA: [u16; MAX_LEVEL as usize + 1] = {
+    let mut t = [0u16; MAX_LEVEL as usize + 1];
+    let mut l = 0;
+    while l <= MAX_LEVEL as usize {
+        t[l] = extra_and_sign(l as u32) as u16;
+        l += 1;
+    }
+    t
+};
+
+/// The extra-bits table, as the slice `TokenCosts` keeps.
 fn extra_table() -> &'static [u16] {
-    static T: OnceLock<Vec<u16>> = OnceLock::new();
-    T.get_or_init(|| (0..=MAX_LEVEL as u32).map(|l| extra_and_sign(l) as u16).collect())
+    &EXTRA
 }
 
 /// The token-tree costs for one frame's coefficient probabilities.
@@ -85,7 +117,19 @@ pub(crate) struct TokenCosts {
     /// The same after a zero, where the end-of-block branch is skipped.
     no_eob: Box<[[[[u16; 12]; 3]; 8]; 4]>,
     extra: &'static [u16],
+    /// `[plane][band][ctx][level]` for levels below [`ROW_LEVELS`]: the
+    /// level's cost after a zero (token, extra bits and sign), so a level
+    /// costs one load in the trellis.
+    rows: Box<[[[[u16; ROW_LEVELS]; 3]; 8]; 4]>,
+    /// `[plane][band][ctx]`: the "not the end of block" branch, which a
+    /// level pays unless it follows a zero.
+    not_eob: [[[u16; 3]; 8]; 4],
 }
+
+/// Levels with a precomputed row (0 to 66: up to dct_cat5; dct_cat6 and
+/// above take the token path). Every cost is at most 12 bools of at most
+/// 2048 (1/256 bits) plus the sign, so the sums fit a u16.
+const ROW_LEVELS: usize = 67;
 
 impl TokenCosts {
     pub(crate) fn new(probs: &CoeffProbs) -> Self {
@@ -121,16 +165,59 @@ impl TokenCosts {
                 }
             }
         }
+        let extra = extra_table();
+        let mut rows = Box::new([[[[0u16; ROW_LEVELS]; 3]; 8]; 4]);
+        let mut not_eob = [[[0u16; 3]; 8]; 4];
+        for plane in 0..4 {
+            for band in 0..8 {
+                for ctx in 0..3 {
+                    let w = &with_eob[plane][band][ctx];
+                    let z = &no_eob[plane][band][ctx];
+                    let branch = w[0] - z[0];
+                    for t in 0..11 {
+                        // No table saturates (see ROW_LEVELS), so the
+                        // branch is the same for every token.
+                        assert_eq!(w[t], z[t] + branch, "token costs saturated");
+                    }
+                    not_eob[plane][band][ctx] = branch;
+                    for (l, r) in rows[plane][band][ctx].iter_mut().enumerate() {
+                        let v = z[token_of(l as u32)] as u32 + extra[l] as u32;
+                        *r = u16::try_from(v).expect("a level's cost fits a u16");
+                    }
+                }
+            }
+        }
         TokenCosts {
             with_eob,
             no_eob,
-            extra: extra_table(),
+            extra,
+            rows,
+            not_eob,
         }
     }
 
     /// The cost of a coefficient of `level` (absolute) at scan position `n`.
     #[inline]
     pub(crate) fn level(&self, plane: usize, n: usize, ctx: usize, after_zero: bool, level: u32) -> u32 {
+        let band = COEFF_BANDS[n];
+        let base = match self.rows[plane][band][ctx].get(level as usize) {
+            Some(&r) => r as u32,
+            None => {
+                self.no_eob[plane][band][ctx][token_of(level)] as u32
+                    + self.extra[level.min(MAX_LEVEL as u32) as usize] as u32
+            }
+        };
+        if after_zero {
+            base
+        } else {
+            base + self.not_eob[plane][band][ctx] as u32
+        }
+    }
+
+    /// [`Self::level`] the long way (token tables and extra bits): the
+    /// whole-block cost uses it, the trellis uses the rows (A2 refined).
+    #[inline]
+    fn level_by_token(&self, plane: usize, n: usize, ctx: usize, after_zero: bool, level: u32) -> u32 {
         let band = COEFF_BANDS[n];
         let t = token_of(level);
         let table = if after_zero { &self.no_eob } else { &self.with_eob };
@@ -146,23 +233,37 @@ impl TokenCosts {
 
     /// The cost of a block's levels (natural order) from position `first`,
     /// with the neighbour context `ctx`.
+    #[cfg_attr(webp_profiling, inline(never))]
+    /// The block's cost from its levels alone (tests and profiling; the
+    /// encoder passes the quantizers' mask to [`Self::block_masked`]).
+    #[cfg(any(test, webp_profiling))]
     pub(crate) fn block(&self, plane: usize, ctx: usize, first: usize, levels: &[i16]) -> u32 {
-        let mut last = None;
-        for n in (first..16).rev() {
-            if levels[ZIGZAG[n]] != 0 {
-                last = Some(n);
-                break;
-            }
+        let mut mask = 0u32;
+        for (n, &z) in ZIGZAG.iter().enumerate() {
+            mask |= ((levels[z] != 0) as u32) << n;
         }
-        let Some(last) = last else {
+        self.block_masked(plane, ctx, first, levels, mask)
+    }
+
+    /// [`Self::block`] given the mask of the levels' non-zero scan
+    /// positions, which the quantizers carry out (A9): the last non-zero
+    /// comes from the mask instead of a backwards search that mispredicts.
+    pub(crate) fn block_masked(&self, plane: usize, ctx: usize, first: usize, levels: &[i16], mask: u32) -> u32 {
+        debug_assert_eq!(
+            mask & !((1u32 << first) - 1),
+            (first..16).fold(0, |m, n| m | (((levels[ZIGZAG[n]] != 0) as u32) << n))
+        );
+        let mask = mask & !((1u32 << first) - 1);
+        if mask == 0 {
             return self.eob(plane, first, ctx);
-        };
+        }
+        let last = 31 - mask.leading_zeros() as usize;
         let mut cost = 0;
         let mut ctx = ctx;
         let mut after_zero = false;
         for n in first..=last {
             let l = levels[ZIGZAG[n]].unsigned_abs() as u32;
-            cost += self.level(plane, n, ctx, after_zero, l);
+            cost += self.level_by_token(plane, n, ctx, after_zero, l);
             ctx = (l as usize).min(2);
             after_zero = l == 0;
         }
@@ -208,6 +309,46 @@ mod tests {
     use crate::bool_encoder::BoolEncoder;
     use crate::tables::DEFAULT_COEFF_PROBS;
     use crate::tokens::{write_block, Writer};
+
+    #[test]
+    fn bit_cost_table_is_the_formula() {
+        for (p, &got) in BIT_COST.iter().enumerate().skip(1) {
+            let want = (-(p as f64 / 256.0).log2() * 256.0).round() as u32;
+            assert_eq!(got, want, "p {p}");
+        }
+        assert_eq!(BIT_COST[0], BIT_COST[1]);
+    }
+
+    #[test]
+    fn level_rows_equal_the_token_path() {
+        // The default probabilities, and extreme ones (every node 1 or 255).
+        let mut tables = vec![DEFAULT_COEFF_PROBS];
+        for v in [1u8, 255, 128] {
+            let mut p = DEFAULT_COEFF_PROBS;
+            for a in p.iter_mut().flatten().flatten().flatten() {
+                *a = v;
+            }
+            tables.push(p);
+        }
+        for probs in &tables {
+            let costs = TokenCosts::new(probs);
+            for plane in 0..4 {
+                for n in 0..16 {
+                    for ctx in 0..3 {
+                        for after_zero in [false, true] {
+                            for level in (0..=80).chain([200, 2114, 5000]) {
+                                assert_eq!(
+                                    costs.level(plane, n, ctx, after_zero, level),
+                                    costs.level_by_token(plane, n, ctx, after_zero, level),
+                                    "plane {plane} n {n} ctx {ctx} after_zero {after_zero} level {level}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn token_costs_follow_coeff_tree() {

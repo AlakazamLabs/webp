@@ -7,3 +7,4 @@
 /ci/browser/node_modules
 /ci/browser/files
 /.ci-cache
+__pycache__/

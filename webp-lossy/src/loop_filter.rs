@@ -25,10 +25,10 @@ fn s2u(v: i32) -> u8 {
 /// The filter parameters of one macroblock.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EdgeParams {
-    mb_limit: i32,
-    sub_limit: i32,
-    interior: i32,
-    hev: i32,
+    pub(crate) mb_limit: i32,
+    pub(crate) sub_limit: i32,
+    pub(crate) interior: i32,
+    pub(crate) hev: i32,
 }
 
 impl EdgeParams {
@@ -75,7 +75,26 @@ fn common_adjust(outer_taps: bool, p1: i32, p0: &mut i32, q0: &mut i32, q1: i32)
 /// after the edge (q0) of the first segment, `across` the step from p0 to
 /// q0, `along` the step to the next segment.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(webp_profiling, inline(never))]
 fn normal_edge(buf: &mut [u8], pos: usize, across: usize, along: usize, len: usize, p: &EdgeParams, mb_edge: bool) {
+    #[cfg(feature = "simd")]
+    crate::simd::normal_edge(buf, pos, across, along, len, p, mb_edge);
+    #[cfg(not(feature = "simd"))]
+    normal_edge_scalar(buf, pos, across, along, len, p, mb_edge);
+}
+
+/// The scalar normal filter (the reference for the `simd` kernel).
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(all(feature = "simd", not(test)), allow(dead_code))]
+pub(crate) fn normal_edge_scalar(
+    buf: &mut [u8],
+    pos: usize,
+    across: usize,
+    along: usize,
+    len: usize,
+    p: &EdgeParams,
+    mb_edge: bool,
+) {
     let edge_limit = if mb_edge { p.mb_limit } else { p.sub_limit };
     for i in 0..len {
         let q = pos + i * along;
@@ -139,6 +158,7 @@ fn normal_edge(buf: &mut [u8], pos: usize, across: usize, along: usize, len: usi
 }
 
 /// The simple filter across one luma edge.
+#[cfg_attr(webp_profiling, inline(never))]
 fn simple_edge(buf: &mut [u8], pos: usize, across: usize, along: usize, len: usize, edge_limit: i32) {
     for i in 0..len {
         let q = pos + i * along;

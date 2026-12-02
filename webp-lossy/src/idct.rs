@@ -55,7 +55,18 @@ pub(crate) fn idct4x4(coeffs: &[i16; 16]) -> [i16; 16] {
 
 /// Adds the inverse DCT of `coeffs` to the 4x4 prediction at `pos` in
 /// `buf` (stride `stride`), clamping to 0..=255.
+#[cfg_attr(webp_profiling, inline(never))]
 pub(crate) fn idct_add(coeffs: &[i16; 16], buf: &mut [u8], pos: usize, stride: usize) {
+    #[cfg(feature = "simd")]
+    crate::simd::idct_add(coeffs, buf, pos, stride);
+    #[cfg(not(feature = "simd"))]
+    idct_add_scalar(coeffs, buf, pos, stride);
+}
+
+/// The scalar [`idct_add`] (the reference for the `simd` kernel).
+#[inline(always)]
+#[cfg_attr(all(feature = "simd", not(test)), allow(dead_code))]
+pub(crate) fn idct_add_scalar(coeffs: &[i16; 16], buf: &mut [u8], pos: usize, stride: usize) {
     let res = idct4x4(coeffs);
     for r in 0..4 {
         let row = &mut buf[pos + r * stride..pos + r * stride + 4];
@@ -67,6 +78,7 @@ pub(crate) fn idct_add(coeffs: &[i16; 16], buf: &mut [u8], pos: usize, stride: u
 
 /// The inverse Walsh-Hadamard transform of the Y2 block: the 16 luma DC
 /// coefficients, in subblock raster order.
+#[cfg_attr(webp_profiling, inline(never))]
 pub(crate) fn iwht4x4(input: &[i16; 16]) -> [i16; 16] {
     let mut tmp = [0i16; 16];
     for c in 0..4 {

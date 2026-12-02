@@ -38,6 +38,24 @@ impl TokenSink for Counter {
     fn fixed(&mut self, _prob: u8, _bit: bool) {}
 }
 
+/// Sums the cost (1/256 bits) of the tokens under given probabilities
+/// (profiling builds).
+#[cfg(webp_profiling)]
+pub(crate) struct CostSink<'a> {
+    pub(crate) probs: &'a CoeffProbs,
+    pub(crate) cost: u64,
+}
+
+#[cfg(webp_profiling)]
+impl TokenSink for CostSink<'_> {
+    fn node(&mut self, plane: usize, band: usize, ctx: usize, node: usize, bit: bool) {
+        self.cost += crate::cost::bit_cost(self.probs[plane][band][ctx][node], bit) as u64;
+    }
+    fn fixed(&mut self, prob: u8, bit: bool) {
+        self.cost += crate::cost::bit_cost(prob, bit) as u64;
+    }
+}
+
 /// Writes token bits with the frame's probabilities.
 pub(crate) struct Writer<'a> {
     pub(crate) enc: &'a mut BoolEncoder,

@@ -11,19 +11,30 @@ use crate::tables::{AC_QUANT, DC_QUANT};
 const C: i32 = 5352;
 const S: i32 = 2217;
 
+/// `v / 2^shift`, rounded half away from zero. Branch-free (the sign of a
+/// residual is unpredictable): with `s` = 0 or -1 for the sign, `(x ^ s) - s`
+/// is `x` or `-x`.
 #[inline(always)]
 fn round_shift(v: i32, shift: u32) -> i32 {
     let half = 1i32 << (shift - 1);
-    if v >= 0 {
-        (v + half) >> shift
-    } else {
-        -((-v + half) >> shift)
-    }
+    let s = v >> 31;
+    (((((v ^ s) - s) + half) >> shift) ^ s) - s
 }
 
 /// Forward DCT of a 4x4 block of residuals (`src` row-major, stride 4).
 /// The decoder's inverse brings the result back to `src`.
+#[cfg_attr(webp_profiling, inline(never))]
 pub(crate) fn fdct4x4(src: &[i32; 16], out: &mut [i32; 16]) {
+    #[cfg(feature = "simd")]
+    crate::simd::fdct4x4(src, out);
+    #[cfg(not(feature = "simd"))]
+    fdct4x4_scalar(src, out);
+}
+
+/// The scalar forward DCT (the reference for the `simd` kernel).
+#[inline(always)]
+#[cfg_attr(all(feature = "simd", not(test)), allow(dead_code))]
+pub(crate) fn fdct4x4_scalar(src: &[i32; 16], out: &mut [i32; 16]) {
     // The inverse is P = M X M^T / 8 with M^T M = 4I, so X = M^T P M / 2.
     // Rows first, kept with 3 fractional bits; then columns.
     let mut tmp = [0i32; 16];
@@ -52,6 +63,7 @@ pub(crate) fn fdct4x4(src: &[i32; 16], out: &mut [i32; 16]) {
 }
 
 /// Forward Walsh-Hadamard transform of the 16 luma DCs (block raster order).
+#[cfg_attr(webp_profiling, inline(never))]
 pub(crate) fn fwht4x4(src: &[i32; 16], out: &mut [i32; 16]) {
     // The inverse is Y = H X H / 8 with H H = 4I (H symmetric), so X = H Y H / 2.
     let h = |x: [i32; 4]| -> [i32; 4] {
@@ -73,7 +85,7 @@ pub(crate) fn fwht4x4(src: &[i32; 16], out: &mut [i32; 16]) {
         let row = h([tmp[r * 4], tmp[r * 4 + 1], tmp[r * 4 + 2], tmp[r * 4 + 3]]);
         for c in 0..4 {
             let v = row[c];
-            out[r * 4 + c] = if v >= 0 { (v + 1) >> 1 } else { -((-v + 1) >> 1) };
+            out[r * 4 + c] = round_shift(v, 1);
         }
     }
 }
@@ -101,6 +113,18 @@ impl Quant {
 /// The largest level a token can carry (DCT_CAT6: 67 + 2^11 - 1).
 pub(crate) const MAX_LEVEL: i32 = 2048 + 66;
 
+/// 2^32 / (d x 256) rounded up, per step size d (0 counts as 1).
+pub(crate) static RECIPROCALS: [u64; 512] = {
+    let mut t = [0u64; 512];
+    let mut d = 0;
+    while d < 512 {
+        let div = if d == 0 { 1 } else { d as u64 };
+        t[d] = (1u64 << 32).div_ceil(div * 256);
+        d += 1;
+    }
+    t
+};
+
 /// Quantizes one coefficient with a rounding offset of `bias / 256` of a step.
 #[inline(always)]
 pub(crate) fn quantize(v: i32, step: i32, bias: i32) -> i32 {
@@ -108,10 +132,8 @@ pub(crate) fn quantize(v: i32, step: i32, bias: i32) -> i32 {
     // Division by a multiply with 2^32 / divisor rounded up. Just below a
     // boundary it can round up by one, which only nudges the rounding
     // offset; the decoder sees whatever level we choose.
-    static RECIPROCALS: std::sync::OnceLock<[u64; 512]> = std::sync::OnceLock::new();
-    let inv = RECIPROCALS.get_or_init(|| std::array::from_fn(|d| (1u64 << 32).div_ceil(d.max(1) as u64 * 256)));
     let num = (a * 256 + bias * step) as u64;
-    let l = ((num * inv[step as usize]) >> 32).min(MAX_LEVEL as u64) as i32;
+    let l = ((num * RECIPROCALS[step as usize]) >> 32).min(MAX_LEVEL as u64) as i32;
     if v < 0 {
         -l
     } else {
@@ -129,6 +151,32 @@ mod tests {
         *seed ^= *seed >> 17;
         *seed ^= *seed << 5;
         *seed
+    }
+
+    #[test]
+    fn round_shift_rounds_half_away_from_zero() {
+        // The branching form it replaced.
+        let reference = |v: i32, shift: u32| {
+            let half = 1i32 << (shift - 1);
+            if v >= 0 {
+                (v + half) >> shift
+            } else {
+                -((-v + half) >> shift)
+            }
+        };
+        let mut seed = 11u32;
+        for shift in [1u32, 9, 16] {
+            for v in (-70_000..=70_000)
+                .step_by(7)
+                .chain([-(1 << 28), (1 << 28) - 1, -1, 0, 1])
+            {
+                assert_eq!(round_shift(v, shift), reference(v, shift), "{v} >> {shift}");
+            }
+            for _ in 0..100_000 {
+                let v = (rnd(&mut seed) >> 3) as i32 - (1 << 28);
+                assert_eq!(round_shift(v, shift), reference(v, shift), "{v} >> {shift}");
+            }
+        }
     }
 
     #[test]

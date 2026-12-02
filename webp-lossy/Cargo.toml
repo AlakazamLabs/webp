@@ -1,6 +1,6 @@
 [package]
 name = "webp-lossy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.80.1"
 license = "MIT OR Apache-2.0"
@@ -19,9 +19,13 @@ default = []
 # Compressed alpha and lossless animation frames, through image-webp's
 # lossless (VP8L) encoder.
 vp8l = ["dep:image-webp"]
+# Vector kernels (SSE2 on x86-64, NEON on aarch64) through the `wide`
+# crate; the output is byte-identical with or without it.
+simd = ["dep:wide"]
 
 [dependencies]
 image-webp = { version = "0.2", optional = true }
+wide = { version = "0.7.33", optional = true }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
@@ -31,3 +35,6 @@ all-features = true
 
 [lints.rust]
 missing_docs = "warn"
+# Profiling builds only (RUSTFLAGS="--cfg webp_profiling"): kernels kept out
+# of line, and work counters. Not a feature.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(webp_profiling)"] }

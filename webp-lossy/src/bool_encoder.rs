@@ -10,8 +10,12 @@
 pub(crate) struct BoolEncoder {
     out: Vec<u8>,
     range: u32,
-    bottom: u32,
-    /// Shifts left before the top byte of `bottom` is complete.
+    /// `bottom` of the RFC, in 64 bits: nothing is shifted out of it, so a
+    /// carry stays in it (as the bit above the byte being completed) until
+    /// that byte is written.
+    low: u64,
+    /// Shifts left before the next byte of `low` is complete (at most zero
+    /// once it is, until it is written).
     bit_count: i32,
 }
 
@@ -25,7 +29,7 @@ impl BoolEncoder {
         BoolEncoder {
             out: Vec::with_capacity(bytes),
             range: 255,
-            bottom: 0,
+            low: 0,
             bit_count: 24,
         }
     }
@@ -47,26 +51,39 @@ impl BoolEncoder {
     pub(crate) fn write(&mut self, prob: u8, bit: bool) {
         let split = 1 + (((self.range - 1) * prob as u32) >> 8);
         if bit {
-            self.bottom = self.bottom.wrapping_add(split);
+            self.low += split as u64;
             self.range -= split;
         } else {
             self.range = split;
         }
-        // Renormalise: one shift per leading zero of the 8-bit range.
-        let shift = self.range.leading_zeros().saturating_sub(24);
-        for _ in 0..shift {
-            self.range <<= 1;
-            if self.bottom & (1 << 31) != 0 {
-                self.carry();
-            }
-            self.bottom <<= 1;
-            self.bit_count -= 1;
-            if self.bit_count == 0 {
-                self.out.push((self.bottom >> 24) as u8);
-                self.bottom &= (1 << 24) - 1;
-                self.bit_count = 8;
-            }
+        // Renormalise in one shift (the range's leading zeros below 8
+        // bits: 0 to 7). With `bit_count` at least 1 before it, at most one
+        // byte completes.
+        let shift = self.range.leading_zeros() - 24;
+        self.range <<= shift;
+        self.low <<= shift;
+        self.bit_count -= shift as i32;
+        if self.bit_count <= 0 {
+            self.put_byte();
         }
+    }
+
+    /// Writes the completed byte of `low`. It sits `-bit_count` bits above
+    /// where the RFC's encoder has it when its count reaches zero; the bit
+    /// above it is a carry into the bytes already written. (The interval
+    /// never reaches past one carry: `low + range` stays below twice the
+    /// byte's place.)
+    #[inline]
+    fn put_byte(&mut self) {
+        let at = 24 + (-self.bit_count) as u32;
+        let v = self.low >> at;
+        debug_assert!(v <= 0x1ff, "at most one carry");
+        if v > 0xff {
+            self.carry();
+        }
+        self.out.push(v as u8);
+        self.low &= (1u64 << at) - 1;
+        self.bit_count += 8;
     }
 
     /// Writes a bit at probability 1/2.
@@ -104,22 +121,13 @@ impl BoolEncoder {
 
     /// Ends the partition and returns its bytes.
     pub(crate) fn finish(mut self) -> Vec<u8> {
-        // Shift out the pending bits of `bottom`, padded with zeros, until
-        // four more bytes are written (as the RFC's flush does), so that a
-        // decoder reading ahead always finds bytes within the partition.
-        let mut pushed = 0;
-        while pushed < 4 {
-            if self.bottom & (1 << 31) != 0 {
-                self.carry();
-            }
-            self.bottom <<= 1;
-            self.bit_count -= 1;
-            if self.bit_count == 0 {
-                self.out.push((self.bottom >> 24) as u8);
-                self.bottom &= (1 << 24) - 1;
-                self.bit_count = 8;
-                pushed += 1;
-            }
+        // Write out the pending bits, padded with zeros, as four more
+        // bytes (as the RFC's flush does), so that a decoder reading ahead
+        // always finds bytes within the partition.
+        for _ in 0..4 {
+            self.low <<= self.bit_count;
+            self.bit_count = 0;
+            self.put_byte();
         }
         self.out
     }
@@ -243,6 +251,122 @@ mod tests {
         *seed ^= *seed >> 17;
         *seed ^= *seed << 5;
         *seed
+    }
+
+    /// The RFC's bit-at-a-time encoder (32-bit `bottom`, a carry taken as
+    /// each set bit leaves bit 31): the reference.
+    struct Reference {
+        out: Vec<u8>,
+        range: u32,
+        bottom: u32,
+        bit_count: i32,
+    }
+
+    impl Reference {
+        fn new() -> Self {
+            Reference {
+                out: Vec::new(),
+                range: 255,
+                bottom: 0,
+                bit_count: 24,
+            }
+        }
+
+        fn carry(&mut self) {
+            for b in self.out.iter_mut().rev() {
+                if *b == 255 {
+                    *b = 0;
+                } else {
+                    *b += 1;
+                    return;
+                }
+            }
+        }
+
+        fn shift(&mut self) {
+            if self.bottom & (1 << 31) != 0 {
+                self.carry();
+            }
+            self.bottom <<= 1;
+            self.bit_count -= 1;
+            if self.bit_count == 0 {
+                self.out.push((self.bottom >> 24) as u8);
+                self.bottom &= (1 << 24) - 1;
+                self.bit_count = 8;
+            }
+        }
+
+        fn write(&mut self, prob: u8, bit: bool) {
+            let split = 1 + (((self.range - 1) * prob as u32) >> 8);
+            if bit {
+                self.bottom = self.bottom.wrapping_add(split);
+                self.range -= split;
+            } else {
+                self.range = split;
+            }
+            while self.range < 128 {
+                self.range <<= 1;
+                self.shift();
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            let target = self.out.len() + 4;
+            while self.out.len() < target {
+                self.shift();
+            }
+            self.out
+        }
+    }
+
+    fn same_bytes(items: &[(u8, bool)]) {
+        let mut a = BoolEncoder::new();
+        let mut b = Reference::new();
+        for (i, &(p, bit)) in items.iter().enumerate() {
+            a.write(p, bit);
+            b.write(p, bit);
+            // The same range, count and length; `low`'s low 32 bits are
+            // the RFC's `bottom` (a carry the RFC has already added to the
+            // bytes sits above them in `low` until its byte is written).
+            assert_eq!(
+                (a.range, a.bit_count, a.out.len(), a.low as u32),
+                (b.range, b.bit_count, b.out.len(), b.bottom),
+                "state after bool {i}"
+            );
+        }
+        assert_eq!(a.finish(), b.finish());
+    }
+
+    #[test]
+    fn whole_shifts_equal_the_bit_at_a_time_encoder() {
+        let mut seed = 2024u32;
+        // Random probabilities and bits, mostly following the probability.
+        for len in [1usize, 2, 9, 1000, 100_000] {
+            let items: Vec<(u8, bool)> = (0..len)
+                .map(|_| {
+                    let p = ((rnd(&mut seed) % 256) as u8).max(1);
+                    (p, (rnd(&mut seed) % 256) as u8 >= p)
+                })
+                .collect();
+            same_bytes(&items);
+        }
+        // Probabilities 1 and 255 with the unlikely bit now and then: long
+        // runs of 0xff bytes, then a carry through all of them.
+        for every in [3usize, 17, 97, 1000] {
+            let items: Vec<(u8, bool)> = (0..200_000)
+                .flat_map(|i| [(255u8, i % every != 0), (1u8, i % (every + 2) == 0)])
+                .collect();
+            same_bytes(&items);
+        }
+        // A carry right after a long run of ones at probability 1/2.
+        let mut items: Vec<(u8, bool)> = vec![(128, true); 5000];
+        items.extend((0..5000).map(|i| (255, i % 2 == 0)));
+        same_bytes(&items);
+        // Shifts of every size (1 to 7) at every bit_count, crossing bytes.
+        for p in 1..=255u8 {
+            let items: Vec<(u8, bool)> = (0..2000).map(|i| (p, (rnd(&mut seed) as usize + i) % 3 == 0)).collect();
+            same_bytes(&items);
+        }
     }
 
     #[test]

@@ -95,6 +95,17 @@ pub(crate) const COEFF_BANDS: [usize; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6,
 /// walking the anti-diagonals alternately up and down, starting right.
 pub(crate) const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
+/// The scan position of each raster position (the inverse of [`ZIGZAG`]).
+pub(crate) const UNZIGZAG: [usize; 16] = {
+    let mut t = [0usize; 16];
+    let mut n = 0;
+    while n < 16 {
+        t[ZIGZAG[n]] = n;
+        n += 1;
+    }
+    t
+};
+
 // The extra-bit probabilities of dct_cat1..dct_cat6 (Section 13.2).
 pub(crate) const PCAT1: [u8; 1] = [159];
 pub(crate) const PCAT2: [u8; 2] = [165, 145];

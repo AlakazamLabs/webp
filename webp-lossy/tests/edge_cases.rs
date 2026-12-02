@@ -105,3 +105,49 @@ fn an_animation_of_one_unchanged_frame_repeated() {
     let f = a.finish().unwrap();
     assert_eq!(walk_chunks(&f), [*b"VP8X", *b"ANIM", *b"ANMF"]);
 }
+
+#[test]
+fn the_file_alone_equals_the_file_with_its_reconstruction() {
+    // encode_rgb/encode_rgba/encode_yuv420 skip building the decoder's
+    // picture; the file must be the one `encode` writes, for every method
+    // and for the quantizer searches.
+    let (w, h) = (53u32, 41u32);
+    let rgba: Vec<u8> = (0..w * h * 4)
+        .map(|i| {
+            if i % 4 == 3 {
+                (i / 7 % 256) as u8
+            } else {
+                (i * 37 % 251) as u8
+            }
+        })
+        .collect();
+    let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    for m in 0..=6u8 {
+        let mut configs = vec![Config::new(60.0).with_method(m)];
+        let mut c = Config::new(60.0).with_method(m);
+        c.target_size = Some(900);
+        configs.push(c);
+        let mut c = Config::new(60.0).with_method(m);
+        c.target_psnr = Some(33.0);
+        configs.push(c);
+        for c in configs {
+            let e = Encoder::new(c);
+            let full = e
+                .encode(Picture::Rgb {
+                    width: w,
+                    height: h,
+                    data: &rgb,
+                })
+                .unwrap();
+            assert_eq!(e.encode_rgb(w, h, &rgb).unwrap(), full.data, "m{m} rgb");
+            let full = e
+                .encode(Picture::Rgba {
+                    width: w,
+                    height: h,
+                    data: &rgba,
+                })
+                .unwrap();
+            assert_eq!(e.encode_rgba(w, h, &rgba).unwrap(), full.data, "m{m} rgba");
+        }
+    }
+}

@@ -7,11 +7,17 @@ publish = false
 license = "MIT OR Apache-2.0"
 description = "Checks webp-lossy against outside decoders and encoders run as separate processes (not published)."
 
+[features]
+simd = ["webp-lossy/simd"]
+
 [dependencies]
 webp-lossy = { path = "../webp-lossy", features = ["vp8l"] }
 image-webp = "0.2"
 png = "0.17"
 ssimulacra2 = "0.5"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(webp_profiling)"] }
 
 [lints.clippy]
 needless_range_loop = "allow"

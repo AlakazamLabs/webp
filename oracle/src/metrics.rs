@@ -53,7 +53,13 @@ fn blur(src: &[f32], w: usize, h: usize) -> Vec<f32> {
 
 /// SSIM on luma (Gaussian window, the usual constants).
 pub fn ssim_luma(a: &[u8], b: &[u8], w: usize, h: usize) -> f64 {
-    let (x, y) = (luma(a), luma(b));
+    ssim_plane(&luma(a), &luma(b), w, h)
+}
+
+/// SSIM of one 8-bit plane given as samples (Gaussian window, the usual
+/// constants).
+pub fn ssim_plane(x: &[f32], y: &[f32], w: usize, h: usize) -> f64 {
+    let (x, y) = (x.to_vec(), y.to_vec());
     let xx: Vec<f32> = x.iter().map(|v| v * v).collect();
     let yy: Vec<f32> = y.iter().map(|v| v * v).collect();
     let xy: Vec<f32> = x.iter().zip(&y).map(|(p, q)| p * q).collect();
@@ -70,6 +76,56 @@ pub fn ssim_luma(a: &[u8], b: &[u8], w: usize, h: usize) -> f64 {
         total += ((2.0 * mx * my + c1) * (2.0 * cxy + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2));
     }
     total / (w * h) as f64
+}
+
+/// Multi-scale SSIM on luma (Wang, Simoncelli and Bovik 2003): five
+/// scales, each halving the picture by 2x2 averaging, with the published
+/// weights; the contrast-structure term at every scale and the luminance
+/// term at the last. A held-out metric: reported, never tuned to.
+pub fn ms_ssim_luma(a: &[u8], b: &[u8], w: usize, h: usize) -> f64 {
+    const WEIGHTS: [f64; 5] = [0.0448, 0.2856, 0.3001, 0.2363, 0.1333];
+    let c1 = (0.01f64 * 255.0).powi(2);
+    let c2 = (0.03f64 * 255.0).powi(2);
+    let (mut x, mut y, mut w, mut h) = (luma(a), luma(b), w, h);
+    let mut result = 1f64;
+    for (scale, &wt) in WEIGHTS.iter().enumerate() {
+        let xx: Vec<f32> = x.iter().map(|v| v * v).collect();
+        let yy: Vec<f32> = y.iter().map(|v| v * v).collect();
+        let xy: Vec<f32> = x.iter().zip(&y).map(|(p, q)| p * q).collect();
+        let (mx, my) = (blur(&x, w, h), blur(&y, w, h));
+        let (sxx, syy, sxy) = (blur(&xx, w, h), blur(&yy, w, h), blur(&xy, w, h));
+        let (mut cs, mut l) = (0f64, 0f64);
+        for i in 0..w * h {
+            let (mx, my) = (mx[i] as f64, my[i] as f64);
+            let vx = sxx[i] as f64 - mx * mx;
+            let vy = syy[i] as f64 - my * my;
+            let cxy = sxy[i] as f64 - mx * my;
+            cs += (2.0 * cxy + c2) / (vx + vy + c2);
+            l += (2.0 * mx * my + c1) / (mx * mx + my * my + c1);
+        }
+        let n = (w * h) as f64;
+        let term = if scale == 4 { (l / n) * (cs / n) } else { cs / n };
+        result *= term.max(1e-6).powf(wt);
+        if scale < 4 {
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            let half = |s: &[f32]| -> Vec<f32> {
+                let mut o = vec![0f32; nw * nh];
+                for yy in 0..nh {
+                    for xx in 0..nw {
+                        let (x0, y0) = ((2 * xx).min(w - 1), (2 * yy).min(h - 1));
+                        let (x1, y1) = ((2 * xx + 1).min(w - 1), (2 * yy + 1).min(h - 1));
+                        o[yy * nw + xx] = (s[y0 * w + x0] + s[y0 * w + x1] + s[y1 * w + x0] + s[y1 * w + x1]) / 4.0;
+                    }
+                }
+                o
+            };
+            x = half(&x);
+            y = half(&y);
+            w = nw;
+            h = nh;
+        }
+    }
+    result
 }
 
 /// SSIMULACRA2 from the `ssimulacra2` crate.
@@ -145,6 +201,77 @@ pub fn bd_rate(anchor_rate: &[f64], anchor_metric: &[f64], test_rate: &[f64], te
     Some((avg.exp() - 1.0) * 100.0)
 }
 
+/// A monotone piecewise cubic Hermite interpolant (Fritsch-Carlson) of
+/// `y` against `x` (x strictly increasing), evaluated at `t`.
+fn pchip(x: &[f64], y: &[f64], t: f64) -> f64 {
+    let n = x.len();
+    let h: Vec<f64> = (0..n - 1).map(|i| x[i + 1] - x[i]).collect();
+    let d: Vec<f64> = (0..n - 1).map(|i| (y[i + 1] - y[i]) / h[i]).collect();
+    let mut m = vec![0f64; n];
+    m[0] = d[0];
+    m[n - 1] = d[n - 2];
+    for i in 1..n - 1 {
+        if d[i - 1] * d[i] > 0.0 {
+            let w1 = 2.0 * h[i] + h[i - 1];
+            let w2 = h[i] + 2.0 * h[i - 1];
+            m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+        }
+    }
+    let k = (0..n - 1).find(|&i| t <= x[i + 1]).unwrap_or(n - 2);
+    let s = (t - x[k]) / h[k];
+    let (h00, h10, h01, h11) = (
+        2.0 * s.powi(3) - 3.0 * s * s + 1.0,
+        s.powi(3) - 2.0 * s * s + s,
+        -2.0 * s.powi(3) + 3.0 * s * s,
+        s.powi(3) - s * s,
+    );
+    h00 * y[k] + h10 * h[k] * m[k] + h01 * y[k + 1] + h11 * h[k] * m[k + 1]
+}
+
+/// [`bd_rate`] with PCHIP interpolation of log-rate against the metric
+/// instead of a cubic fit (the check column). Points are sorted by metric;
+/// `None` without overlap, with fewer than two points, or with a metric
+/// that repeats.
+pub fn bd_rate_pchip(
+    anchor_rate: &[f64],
+    anchor_metric: &[f64],
+    test_rate: &[f64],
+    test_metric: &[f64],
+) -> Option<f64> {
+    let prep = |r: &[f64], m: &[f64]| -> Option<(Vec<f64>, Vec<f64>)> {
+        let mut v: Vec<(f64, f64)> = m.iter().zip(r).map(|(&m, &r)| (m, r.ln())).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if v.len() < 2 || v.windows(2).any(|w| w[1].0 <= w[0].0) {
+            return None;
+        }
+        Some(v.into_iter().unzip())
+    };
+    let (ma, la) = prep(anchor_rate, anchor_metric)?;
+    let (mt, lt) = prep(test_rate, test_metric)?;
+    let lo = ma[0].max(mt[0]);
+    let hi = ma[ma.len() - 1].min(mt[mt.len() - 1]);
+    if !(hi > lo) {
+        return None;
+    }
+    // Simpson's rule on 1000 intervals.
+    let n = 1000;
+    let step = (hi - lo) / n as f64;
+    let mut sum = 0.0;
+    for i in 0..=n {
+        let t = lo + i as f64 * step;
+        let w = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += w * (pchip(&mt, &lt, t) - pchip(&ma, &la, t));
+    }
+    let avg = sum * step / 3.0 / (hi - lo);
+    Some((avg.exp() - 1.0) * 100.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +282,8 @@ mod tests {
         let a: Vec<f64> = m.iter().map(|x: &f64| (x / 6.0).exp()).collect();
         let t: Vec<f64> = a.iter().map(|r| r / 2.0).collect();
         let bd = bd_rate(&a, &m, &t, &m).expect("overlap");
+        assert!((bd + 50.0).abs() < 1e-6, "{bd}");
+        let bd = bd_rate_pchip(&a, &m, &t, &m).expect("overlap");
         assert!((bd + 50.0).abs() < 1e-6, "{bd}");
     }
 }
